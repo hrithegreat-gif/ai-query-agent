@@ -4,19 +4,18 @@ import re
 from collections.abc import AsyncIterator
 from datetime import date, datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
 
-from app.config import settings
+from app.config import load_prompt, settings
 from app.services.events import sse
 from app.services.memory import append_memory, get_memory
 from app.services.storage import save_message
-from app.services.web import SearchResult, scrape_url, search_web, rank_sources, score_source
-from app.config import load_prompt, settings
+from app.services.web import SearchResult, rank_sources, scrape_url, search_web
 
 SYSTEM_PROMPT = load_prompt("system")
-DECOMPOSE_PROMPT = load_prompt("decompose")
 CONFIDENCE_PROMPT = load_prompt("confidence")
 CONTRADICTIONS_PROMPT = load_prompt("contradictions")
 FOLLOWUPS_PROMPT = load_prompt("followups")
@@ -30,7 +29,14 @@ llm = ChatOllama(
 )
 
 
-CITATION_PATTERN = re.compile(r"\[Source:\s*(https?://[^\]\s]+)\s*\]")
+_CITATION_PATTERN = re.compile(r"\[Source:\s*(https?://[^\]\s]+)\s*\]")
+_HEALTH_QUERY_PATTERN = re.compile(
+    r"\b(health|healthy|unhealthy|medical|medicine|medication|nutrition|nutrient|diet|"
+    r"symptom|disease|diagnos\w*|treatment|therapy|dosage|side effects?|safety|safe|"
+    r"risk|benefit|pregnan\w*|blood pressure|diabetes|cancer|caffeine|allerg\w*|"
+    r"harmful|wellness|good for you|bad for you|sleep|heart health)\b",
+    re.IGNORECASE,
+)
 MAX_REQUERY_ATTEMPTS = 2
 
 
@@ -170,6 +176,50 @@ def _build_citations(sources: list[SearchResult]) -> list[dict[str, Any]]:
     ]
 
 
+def _citation_key(url: str) -> str:
+    """Normalize harmless URL differences while preserving query strings."""
+    try:
+        parsed = urlsplit(url.strip())
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            return ""
+        path = parsed.path.rstrip("/")
+        return urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), path, parsed.query, ""))
+    except ValueError:
+        return ""
+
+
+def _requires_live_health_search(query: str) -> bool:
+    """Health and medical claims must be checked against live sources."""
+    return bool(_HEALTH_QUERY_PATTERN.search(query))
+
+
+def _verify_answer_citations(
+    answer: str,
+    sources: list[SearchResult],
+) -> tuple[str, list[dict[str, Any]]]:
+    """Keep only citations whose URLs match retrieved sources; return those sources."""
+    sources_by_key: dict[str, SearchResult] = {}
+    for source in sources:
+        key = _citation_key(source.url)
+        if key:
+            sources_by_key[key] = source
+    cited_sources: list[SearchResult] = []
+    cited_keys: set[str] = set()
+
+    def replace_citation(match: re.Match[str]) -> str:
+        key = _citation_key(match.group(1))
+        source = sources_by_key.get(key)
+        if source is None:
+            return "[Citation could not be verified]"
+        if key not in cited_keys:
+            cited_keys.add(key)
+            cited_sources.append(source)
+        return f"[Source: {source.url}]"
+
+    verified_answer = _CITATION_PATTERN.sub(replace_citation, answer)
+    return verified_answer, _build_citations(cited_sources)
+
+
 def _answer_messages(
     query: str,
     web_context: str,
@@ -200,20 +250,32 @@ async def _search_sub_question(sub_question: str) -> tuple[str, list[SearchResul
     return sub_question, await search_web(sub_question)
 
 
-def _confidence_fallback(answer: str, citations: list[dict[str, Any]]) -> dict[str, str]:
-    if len(citations) >= 2:
-        return {"level": "HIGH", "reason": f"{len(citations)} cited sources support the answer."}
+def _confidence_fallback(citations: list[dict[str, Any]]) -> dict[str, str]:
+    if not citations:
+        return {"level": "LOW", "reason": "The answer contains no verified citations to retrieved sources."}
     if len(citations) == 1:
-        return {"level": "MEDIUM", "reason": "One cited source supports the answer."}
-    if "not configured" in answer.lower() or "did not return" in answer.lower():
-        return {"level": "LOW", "reason": "Live source retrieval was unavailable or empty."}
-    return {"level": "MEDIUM", "reason": "No live sources were needed or cited for this answer."}
+        return {"level": "MEDIUM", "reason": "Only one verified source is available, so independent support is limited."}
+    return {"level": "MEDIUM", "reason": "The confidence evaluator was unavailable; source count alone cannot establish high confidence."}
 
 
-async def _confidence(answer: str, citations: list[dict[str, Any]]) -> dict[str, str]:
+async def _confidence(
+    query: str,
+    answer: str,
+    citations: list[dict[str, Any]],
+) -> dict[str, str]:
+    if not citations:
+        return _confidence_fallback(citations)
+
     prompt = [
-    SystemMessage(content=CONFIDENCE_PROMPT),
-        HumanMessage(content=f"Answer:\n{answer}\n\nCitation count: {len(citations)}"),
+        SystemMessage(content=CONFIDENCE_PROMPT),
+        HumanMessage(
+            content=(
+                f"User question:\n{query}\n\n"
+                f"Answer:\n{answer}\n\n"
+                "Verified cited evidence (each item corresponds to a URL cited in the answer):\n"
+                f"{json.dumps(citations, ensure_ascii=False)}"
+            )
+        ),
     ]
     try:
         response = await llm.ainvoke(prompt)
@@ -222,12 +284,9 @@ async def _confidence(answer: str, citations: list[dict[str, Any]]) -> dict[str,
         if level not in {"HIGH", "MEDIUM", "LOW"}:
             level = "MEDIUM"
         reason = str(parsed.get("reason", "")).strip() or "Confidence was estimated from the answer and citations."
-        result = {"level": level, "reason": reason}
-        
-        return result
-    except Exception as exc:
-        
-        return _confidence_fallback(answer, citations)
+        return {"level": level, "reason": reason}
+    except Exception:
+        return _confidence_fallback(citations)
 
 
 async def _refine_query(query: str, answer: str) -> str:
@@ -291,8 +350,9 @@ async def _followups(query: str, answer: str) -> list[str]:
 
 async def _build_live_context(query: str) -> AsyncIterator[tuple[str, list[SearchResult], str]]:
     plan = await query_plan(query)
-    
-    if not plan["needs_search"]:
+
+    needs_search = plan["needs_search"] or _requires_live_health_search(query)
+    if not needs_search:
         yield ("", [], "")
         return
 
@@ -315,6 +375,11 @@ async def _build_live_context(query: str) -> AsyncIterator[tuple[str, list[Searc
         # Rank results
         ranked_pairs = rank_sources(all_results, query, top_k=3)
         ranked_results = [r for r, _ in ranked_pairs]
+        ranked_keys = {_source_key(result) for result in ranked_results}
+        context_searches = [
+            (sub_question, [result for result in results if _source_key(result) in ranked_keys])
+            for sub_question, results in searches
+        ]
 
         yield (
             _tool_call(
@@ -325,7 +390,7 @@ async def _build_live_context(query: str) -> AsyncIterator[tuple[str, list[Searc
                 {"sources": [item.__dict__ for item in ranked_results]},
             ),
             ranked_results,
-            _format_decomposed_context(searches),
+            _format_decomposed_context(context_searches),
         )
         return
 
@@ -396,6 +461,33 @@ async def stream_chat(query: str, session_id: str) -> AsyncIterator[str]:
         if context:
             web_context = context
 
+    if _requires_live_health_search(query) and not all_sources:
+        answer = (
+            "I couldn't retrieve verifiable live health sources for this question, so I can't give a "
+            "source-grounded answer right now. Check that TAVILY_API_KEY is configured and try again."
+        )
+        confidence = {
+            "level": "LOW",
+            "reason": "No live sources were retrieved for this health-related question.",
+        }
+        yield sse("token", {"token": answer})
+        yield sse("confidence", confidence)
+        await save_message(session_id, "assistant", answer)
+        await append_memory(session_id, "assistant", answer)
+        yield sse(
+            "done",
+            {
+                "message": "complete",
+                "answer": answer,
+                "sources": [],
+                "citations": [],
+                "confidence": confidence,
+                "contradictions": None,
+                "followups": [],
+            },
+        )
+        return
+
     if all_sources or web_context:
         yield _tool_call("ANSWERING", "ollama", settings.ollama_model, "Generating answer")
 
@@ -414,9 +506,8 @@ async def stream_chat(query: str, session_id: str) -> AsyncIterator[str]:
         )
         return
 
-    answer = "".join(answer_parts)
-    citations = _build_citations(all_sources)
-    confidence = await _confidence(answer, citations) if all_sources else None
+    answer, citations = _verify_answer_citations("".join(answer_parts), all_sources)
+    confidence = await _confidence(query, answer, citations) if all_sources else None
 
     # ── Auto re-query loop ────────────────────────────────────────────────────
     for attempt in range(1, MAX_REQUERY_ATTEMPTS + 1):
@@ -436,19 +527,25 @@ async def stream_chat(query: str, session_id: str) -> AsyncIterator[str]:
         if not refined_results:
             continue
 
-        all_sources = _dedupe_results([*all_sources, *refined_results])
-        web_context = f"{web_context}\n\nRefined search context:\n{_format_sources(refined_results)}"
+        ranked_pairs = rank_sources(refined_results, refined_query, top_k=3)
+        ranked_results = [result for result, _ in ranked_pairs]
+        all_sources = _dedupe_results([*all_sources, *ranked_results])
+        page_contents = await asyncio.gather(*[scrape_url(result.url) for result in ranked_results])
+        web_context = (
+            f"{web_context}\n\nRefined search context:\n"
+            f"{_format_sources(ranked_results, list(page_contents))}"
+        )
 
         yield _tool_call(
             "SEARCHING",
             "tavily_search",
             refined_query,
-            f"Search attempt {attempt + 1}/{MAX_REQUERY_ATTEMPTS + 1} returned {len(refined_results)} results",
-            {"sources": [item.__dict__ for item in refined_results], "attempt": attempt + 1},
+            f"Search attempt {attempt}/{MAX_REQUERY_ATTEMPTS} returned {len(refined_results)} results; ranked and read the top {len(ranked_results)}",
+            {"sources": [item.__dict__ for item in ranked_results], "attempt": attempt},
         )
 
-        yield sse("token", {"token": "\n\n**Refined answer after additional search:**\n"})
-        answer_parts.append("\n\n**Refined answer after additional search:**\n")
+        yield sse("answer_reset", {"message": "Replacing the answer with a source-refined answer."})
+        answer_parts = []
 
         try:
             async for token in _stream_answer(_answer_messages(query, web_context, history)):
@@ -464,9 +561,18 @@ async def stream_chat(query: str, session_id: str) -> AsyncIterator[str]:
             )
             return
 
-        answer = "".join(answer_parts)
-        citations = _build_citations(all_sources)
-        confidence = await _confidence(answer, citations)
+        answer, citations = _verify_answer_citations("".join(answer_parts), all_sources)
+        confidence = await _confidence(query, answer, citations)
+
+    if _requires_live_health_search(query) and not citations:
+        answer = (
+            "I found search results, but couldn't verify citations in the generated answer against them. "
+            "I can't present those health claims as source-grounded. Please try again."
+        )
+        confidence = {
+            "level": "LOW",
+            "reason": "The generated answer did not contain citations matching retrieved sources.",
+        }
 
     # ── Post-answer analysis ──────────────────────────────────────────────────
     contradictions = await _contradictions(all_sources) if all_sources else None
@@ -487,6 +593,7 @@ async def stream_chat(query: str, session_id: str) -> AsyncIterator[str]:
         "done",
         {
             "message": "complete",
+            "answer": answer,
             "sources": [item.__dict__ for item in all_sources],
             "citations": citations,
             "confidence": confidence,

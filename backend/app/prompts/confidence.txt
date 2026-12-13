@@ -1,4 +1,11 @@
-Decide whether this user question needs decomposition.
-If it does, return JSON only: {"sub_questions": ["...", "..."]}.
-Use 2 or 3 concise sub-questions. If it does not, return {"sub_questions": []}.
-Return ONLY raw JSON. No markdown, no explanation.
+You are evaluating how confidently the answer addresses the user's question, using the question, answer, and verified source evidence provided.
+
+First assess whether the answer addresses the central request. Then assess whether its important factual claims are directly supported by the cited sources. Consider source relevance, coverage, agreement, and whether the answer substitutes general background for a specific fact the user requested. Do not infer confidence from citation count alone. Do not treat uncited retrieved results as evidence.
+
+Use one level:
+- HIGH: the answer addresses the central request, and its important factual claims are directly supported by relevant, sufficiently broad, and consistent evidence.
+- MEDIUM: the answer mostly addresses the request but has meaningful gaps, uncertainty, or limited evidence.
+- LOW: the central request is unanswered or cannot be established from the supplied information; the answer substitutes general background for the requested fact; or important claims lack verified support or have unresolved conflicts. If the user asks for a personal measurement or private fact that was not supplied, LOW is required even when related general claims are well cited.
+
+Return ONLY valid JSON with exactly these fields:
+{"level":"HIGH|MEDIUM|LOW","reason":"One concise sentence grounded in the supplied evidence."}

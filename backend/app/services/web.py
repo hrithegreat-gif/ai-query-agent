@@ -5,7 +5,6 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import urlparse
 from pydantic import BaseModel
-from langchain_core.tools import tool
 from app.config import settings
 
 @dataclass
@@ -123,10 +122,6 @@ class SourceRanker:
         return diverse_scored_sources[:top_k]
 
 
-def score_source(source: SearchResult, query: str) -> SourceScore:
-    return SourceRanker.score_source(source, query)
-
-
 def rank_sources(sources: list[SearchResult], query: str, top_k: int = 3) -> list[tuple[SearchResult, SourceScore]]:
     return SourceRanker.rank_sources(sources, query, top_k)
 
@@ -182,22 +177,3 @@ async def scrape_url(url: str, limit: int = 3000) -> str:
         return await asyncio.to_thread(run_scrape)
     except Exception:
         return ""
-
-
-@tool
-async def search_web_tool(query: str) -> str:
-    """Search the live web and return top results as title, URL, snippet, and date."""
-    results = await search_web(query)
-    if not results:
-        return "No live web results were available."
-    return "\n\n".join(
-        f"Title: {item.title}\nURL: {item.url}\nSnippet: {item.snippet}\nPublished: {item.published_date or 'unknown'}"
-        for item in results
-    )
-
-
-@tool
-async def fetch_page_content(url: str) -> str:
-    """Fetch clean markdown for a web page when search snippets are not enough."""
-    content = await scrape_url(url)
-    return content or "No page content was available."

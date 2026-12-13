@@ -10,6 +10,8 @@ FIELDS:
 RULES:
 - If the query is about well-established knowledge (math, physics, code syntax, history), 'needs_search' should be False.
 - If the query involves "latest", "current", "news", or specific recent dates, 'needs_search' should be True.
+- If the query asks about health, medicine, nutrition, symptoms, diseases, treatment, safety, or health risks and benefits, 'needs_search' MUST be True, even if the topic seems familiar or well established.
+- For health-related queries, use reliable medical, government, or peer-reviewed sources where available. Do not rely on general lifestyle blogs for medical claims.
 - If the query asks for a comparison or a detailed report, 'complex' should be True.
 
 Return ONLY raw JSON. No markdown, no extra text.

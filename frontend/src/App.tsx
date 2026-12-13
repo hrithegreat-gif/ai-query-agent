@@ -156,31 +156,36 @@ function parseSse(buffer: string): { events: SseEvent[]; rest: string } {
   return { events, rest }
 }
 
-function renderAnswer(content: string): ReactNode[] {
+function renderAnswer(content: string, citations: Citation[] = []): ReactNode[] {
   const parts: ReactNode[] = []
   let lastIndex = 0
+  const verifiedUrls = new Set(citations.map((citation) => citation.url))
 
   for (const match of content.matchAll(sourcePattern)) {
     const fullMatch = match[0]
-    const url = match[1].replace(/[.,)]$/, '')
+    const url = match[1]
     const index = match.index ?? 0
 
     if (index > lastIndex) {
       parts.push(content.slice(lastIndex, index))
     }
 
-    parts.push(
-      <a
-        className="inline-flex items-center gap-1 text-hcl-blue-500 bg-hcl-blue-50 border border-hcl-blue-200 rounded-full px-2 py-0.5 text-[11px] font-bold no-underline hover:bg-hcl-blue-100 transition-colors dark:bg-slate-800 dark:border-slate-700 dark:text-hcl-blue-300"
-        href={url}
-        target="_blank"
-        rel="noreferrer"
-        key={`${url}-${index}`}
-      >
-        <Globe className="w-3 h-3" />
-        Source
-      </a>,
-    )
+    if (verifiedUrls.has(url)) {
+      parts.push(
+        <a
+          className="inline-flex items-center gap-1 text-hcl-blue-500 bg-hcl-blue-50 border border-hcl-blue-200 rounded-full px-2 py-0.5 text-[11px] font-bold no-underline hover:bg-hcl-blue-100 transition-colors dark:bg-slate-800 dark:border-slate-700 dark:text-hcl-blue-300"
+          href={url}
+          target="_blank"
+          rel="noreferrer"
+          key={`${url}-${index}`}
+        >
+          <Globe className="w-3 h-3" />
+          Source
+        </a>,
+      )
+    } else {
+      parts.push(fullMatch)
+    }
     lastIndex = index + fullMatch.length
   }
 
@@ -626,12 +631,33 @@ function App() {
             })
           }
 
+          if (item.event === 'answer_reset') {
+            setMessages((current) => {
+              const updated = current.map((message) =>
+                message.id === assistantId
+                  ? {
+                      ...message,
+                      content: '',
+                      citations: [],
+                      confidence: undefined,
+                      contradictions: undefined,
+                      followups: [],
+                      status: payload.message ?? 'Revising answer with additional sources',
+                    }
+                  : message,
+              )
+              updateActiveSessionMessages(updated)
+              return updated
+            })
+          }
+
           if (item.event === 'done') {
             setMessages((current) => {
               const updated = current.map((message) =>
                 message.id === assistantId
                   ? {
                       ...message,
+                      content: payload.answer ?? message.content,
                       status: undefined,
                       sources: payload.sources ?? message.sources,
                       citations: payload.citations ?? [],
@@ -815,7 +841,7 @@ function App() {
                     <div className="text-[14px] leading-[1.65] whitespace-pre-wrap break-words">
                       {message.content ? (
                         <span className={message.role === 'user' ? 'text-white' : 'text-hcl-navy-600 dark:text-slate-300'}>
-                          {renderAnswer(message.content)}
+                          {renderAnswer(message.content, message.citations ?? [])}
                         </span>
                       ) : !message.complete ? (
                         <div className="flex flex-col gap-2.5 py-2">

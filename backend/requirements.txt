@@ -7,6 +7,6 @@ langchain-core
 pydantic
 tavily-python
 firecrawl-py
-sqlalchemy
+sqlalchemy[asyncio]
 asyncpg
 redis
